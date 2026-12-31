@@ -1,0 +1,314 @@
+#!/system/bin/sh
+
+NAME=@NAME@
+VERSION=@VERSION@
+BUILD_ID=@BUILD_ID@
+EXPECTED_UI_BUILD=@UI_BUILD@
+
+say() { printf '%s\n' "$*"; }
+al_color_enabled() {
+    [ -z "${NO_COLOR:-}" ] && [ "${AL_NO_COLOR:-0}" != "1" ]
+}
+al_message() {
+    if al_color_enabled; then
+        printf '\033[1;32m[+]\033[1;37m %s\033[0m\n' "$*"
+    else
+        printf '[+] %s\n' "$*"
+    fi
+}
+die() { al_message "ERROR: $*" >&2; exit 1; }
+
+
+SELF=$0
+[ -f "$SELF" ] || die "cannot locate own file ($SELF); run it as: sh <path to script>"
+
+detect_abi() {
+    abi=$(getprop ro.product.cpu.abi 2>/dev/null)
+    if [ "$abi" = arm64-v8a ]; then
+        printf 'arm64-v8a\n'
+        return 0
+    fi
+    case $(uname -m 2>/dev/null) in
+        aarch64|arm64) printf 'arm64-v8a\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+manifest() {
+    sed -n '/^#__MANIFEST__$/,/^#__END__$/p' "$SELF" | sed '1d;$d;s/^#//'
+}
+
+binsize() {
+    sed -n '/^#__BINSIZES__$/,/^#__END__$/p' "$SELF" | sed '1d;$d;s/^#//' \
+        | while read -r _a _s; do [ "$_a" = "$1" ] && printf '%s\n' "$_s"; done
+}
+
+embedded_abis() {
+    sed -n 's/^#__BIN_\([A-Za-z0-9_-]*\)__$/\1/p' "$SELF"
+}
+
+has_abi() {
+    embedded_abis | grep -qx "$1"
+}
+
+pick_dir() {
+    for base in "$VISION_DIR" "$ALCHEAT_DIR" /data/local/tmp "$TMPDIR" "$(dirname "$SELF")" "$HOME" /sdcard; do
+        [ -n "$base" ] || continue
+        dir="$base/.$NAME"
+        if [ -f "$dir/.stamp" ] && [ -x "$dir/$NAME" ]; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+    done
+    _sh=$(command -v sh 2>/dev/null)
+    [ -n "$_sh" ] || _sh=/system/bin/sh
+    _fallback=""
+    for base in "$VISION_DIR" "$ALCHEAT_DIR" "$TMPDIR" /data/local/tmp "$(dirname "$SELF")" "$HOME" /sdcard; do
+        [ -n "$base" ] || continue
+        dir="$base/.$NAME"
+        mkdir -p "$dir" 2>/dev/null || continue
+        [ -n "$_fallback" ] || _fallback=$dir
+        probe="$dir/.probe"
+        printf '#!%s\nexit 7\n' "$_sh" > "$probe" 2>/dev/null || continue
+        chmod 755 "$probe" 2>/dev/null || { rm -f "$probe"; continue; }
+        "$probe" >/dev/null 2>&1
+        status=$?
+        rm -f "$probe"
+        [ "$status" -eq 7 ] && { printf '%s\n' "$dir"; return 0; }
+    done
+    [ -n "$_fallback" ] || return 1
+    printf '%s\n' "$_fallback"
+    al_message "WARNING: no directory proved executable; trying $_fallback" >&2
+    return 0
+}
+
+fsize() {
+    [ -f "$1" ] || return 0
+    wc -c < "$1" 2>/dev/null | tr -d ' '
+}
+
+unpack_block() {
+    _name=$1
+    _out=$2
+    _tmp=$2.new
+    _pat=$(printf '%s' "$_name" | sed 's/[.[\*^$]/\\&/g')
+    rm -f "$_tmp"
+    if ! sed -n "/^#__${_pat}__\$/,/^#__END__\$/p" "$SELF" \
+        | sed '1d;$d;s/^#//' \
+        | base64 -d \
+        | gzip -dc > "$_tmp"
+    then
+        rm -f "$_tmp"
+        return 1
+    fi
+    if ! mv -f "$_tmp" "$_out"; then
+        rm -f "$_tmp"
+        return 1
+    fi
+    return 0
+}
+
+running_pids() {
+    _bin=$1
+    _found=""
+    if command -v pidof >/dev/null 2>&1; then
+        _candidates=$(pidof "$NAME" 2>/dev/null)
+    else
+        _candidates=""
+        for _d in /proc/[0-9]*; do
+            _candidates="$_candidates ${_d#/proc/}"
+        done
+    fi
+    for _p in $_candidates; do
+        [ "$_p" = "$$" ] && continue
+        _d=/proc/$_p
+
+        _exe=$(readlink "$_d/exe" 2>/dev/null) || continue
+        case "$_exe" in
+            "$_bin"|"$_bin "*) ;;
+            *) continue ;;
+        esac
+
+        _stat=$(cat "$_d/stat" 2>/dev/null) || continue
+        _rest=${_stat##*') '}
+        _state=${_rest%% *}
+        [ "$_state" = "Z" ] && continue
+
+        _found="$_found $_p"
+    done
+    [ -n "$_found" ] && printf '%s\n' $_found
+    return 0
+}
+
+self_stamp() {
+    printf '%s:%s\n' "$VERSION" "$BUILD_ID"
+}
+
+stamp_matches() {
+    [ -f "$1/.stamp" ] || return 1
+    [ "$(cat "$1/.stamp" 2>/dev/null)" = "$(self_stamp)" ]
+}
+
+unpack() {
+    _abi=$1
+    _out=$2
+    command -v base64 >/dev/null 2>&1 || die "'base64' not found (expected in toybox/busybox)"
+    command -v gzip   >/dev/null 2>&1 || die "'gzip' not found (expected in toybox/busybox)"
+    unpack_block "BIN_$_abi" "$_out" || die "failed to unpack the $_abi payload"
+    [ -s "$_out" ] || die "unpacked $_abi payload is empty"
+    chmod 755 "$_out" || die "cannot mark $_out executable"
+}
+
+MODE=run
+case "$1" in
+    --info)
+        say "$NAME $VERSION"
+        say "embedded ABIs:"
+        for a in $(embedded_abis); do
+            n=$(sed -n "/^#__BIN_${a}__\$/,/^#__END__\$/p" "$SELF" | sed '1d;$d' | wc -l | tr -d ' ')
+            say "  $a  ($n base64 lines)"
+        done
+        say "device ABI: $(detect_abi 2>/dev/null || echo unknown)"
+        say "embedded assets:"
+        manifest | while read -r n s; do [ -n "$n" ] && say "  $n  ($s bytes)"; done
+        exit 0
+        ;;
+    --extract) MODE=extract; shift ;;
+    --version) say "$NAME $VERSION"; exit 0 ;;
+    --ui-build) MODE=ui-build; shift ;;
+    --stop)    MODE=stop; shift ;;
+    --help|-h)
+        say "Usage: sh @NAME@-@VERSION@.sh [--ui-build|--info|--extract|--version|--stop|--help]"
+        exit 0
+        ;;
+esac
+
+ABI=$(detect_abi) || die "unsupported CPU: $(uname -m 2>/dev/null)"
+
+if ! has_abi "$ABI"; then
+    die "no embedded binary for $ABI. Built for: $(embedded_abis | tr '\n' ' ')"
+fi
+
+DIR=$(pick_dir) || die "no writable+executable directory found. Set VISION_DIR=/some/path and retry."
+BIN="$DIR/$NAME"
+
+signal_pids() {
+    for _p in $1; do
+        if ! kill "-$2" "$_p" 2>/dev/null; then
+            command -v su >/dev/null 2>&1 && su -c "kill -$2 $_p" >/dev/null 2>&1
+        fi
+    done
+}
+
+stop_running() {
+    _pids=$(running_pids "$BIN")
+    [ -n "$_pids" ] || return 0
+
+    al_message "stopping previous instance (pid $_pids)"
+    signal_pids "$_pids" TERM
+
+    _i=0
+    while [ "$_i" -lt 50 ]; do
+        sleep 0.05 2>/dev/null || sleep 1
+        _pids=$(running_pids "$BIN")
+        if [ -z "$_pids" ]; then
+            sleep 0.15 2>/dev/null || true
+            return 0
+        fi
+        _i=$((_i + 1))
+    done
+
+    al_message "previous instance unresponsive; terminating"
+    signal_pids "$_pids" KILL
+    _i=0
+    while [ "$_i" -lt 20 ]; do
+        sleep 0.05 2>/dev/null || sleep 1
+        _pids=$(running_pids "$BIN")
+        if [ -z "$_pids" ]; then
+            sleep 0.3 2>/dev/null || true
+            return 0
+        fi
+        _i=$((_i + 1))
+    done
+    return 1
+}
+
+if [ "$MODE" = stop ]; then
+    _pids=$(running_pids "$BIN")
+    if [ -n "$_pids" ]; then
+        stop_running && al_message "stopped" || al_message "could not stop pid $_pids"
+    else
+        al_message "nothing running"
+    fi
+    exit 0
+fi
+
+# Diagnostics must not terminate the existing overlay or game session.
+if [ "${ALCHEAT_KEEP_RUNNING:-0}" != "1" ]; then
+    stop_running || al_message "WARNING: previous instance would not stop; continuing"
+fi
+
+FORCE=1
+if stamp_matches "$DIR"; then
+    FORCE=0
+else
+    al_message "new build, unpacking"
+fi
+
+WANT_BIN=$(binsize "$ABI")
+HAVE_BIN=$(fsize "$BIN")
+if [ "$FORCE" = "0" ] && [ -n "$WANT_BIN" ] && [ "$HAVE_BIN" = "$WANT_BIN" ]; then
+    : # already the current binary
+else
+    unpack "$ABI" "$BIN"
+fi
+
+verify_payload_version() {
+    _native=$("$BIN" --version 2>/dev/null) || return 1
+    [ "$_native" = "$NAME $VERSION" ]
+}
+if ! verify_payload_version; then
+    al_message "cached executable version differs; extracting fresh copy"
+    unpack "$ABI" "$BIN"
+    if ! verify_payload_version; then
+        die "native executable version differs from launcher $VERSION; rebuild with 'sh compile.sh clean'"
+    fi
+fi
+# Refuse to run a stale cached executable even when its version string matches.
+verify_ui_build() {
+    _native_ui=$("$BIN" --ui-build 2>/dev/null) || return 1
+    [ "$_native_ui" = "$EXPECTED_UI_BUILD" ]
+}
+if ! verify_ui_build; then
+    al_message "native UI differs from this package; extracting fresh copy"
+    unpack "$ABI" "$BIN"
+    verify_ui_build || die "native UI marker mismatch: rebuild with 'sh compile.sh clean'"
+fi
+al_message "release verified: $VERSION (build $BUILD_ID, UI $EXPECTED_UI_BUILD)"
+if [ "$MODE" = run ]; then
+    "$BIN" --banner || al_message 'WARNING: native banner unavailable'
+fi
+
+"$BIN" --sync-assets "$SELF" "$DIR" "$FORCE" || die "native asset integrity/extraction failed"
+
+[ "$FORCE" = "1" ] && printf '%s\n' "$(self_stamp)" > "$DIR/.stamp" 2>/dev/null
+
+ALCHEAT_ASSETS=$DIR
+export ALCHEAT_ASSETS
+
+if [ "$MODE" = ui-build ]; then
+    say "$NAME $VERSION | UI $EXPECTED_UI_BUILD"
+    exit 0
+fi
+if [ "$MODE" = extract ]; then
+    say "$BIN"
+    exit 0
+fi
+
+UID_NOW=$(id -u 2>/dev/null || echo 0)
+if [ "$UID_NOW" != "0" ] && command -v su >/dev/null 2>&1; then
+    su -c "ALCHEAT_ASSETS=$DIR $BIN $*" && exit 0
+    al_message "WARNING: su failed; running unprivileged"
+fi
+
+exec "$BIN" "$@"

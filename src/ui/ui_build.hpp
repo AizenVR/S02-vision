@@ -1,0 +1,2 @@
+#pragma once
+#define AL_UI_BUILD_ID "VISION-ESP-LITE-20261208-264"
