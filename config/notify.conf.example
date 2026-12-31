@@ -1,0 +1,7 @@
+# Discord session alert settings. Keep private; do not bundle a real webhook.
+# Device/session metadata are sent ONLY after explicit opt-in (YES).
+# Payload: date/time, model, device type, Android version, battery,
+# random installation ID and the configured maximum-device count.
+ALCHEAT_NOTIFY_CONSENT=NO
+ALCHEAT_NOTIFY_WEBHOOK_URL=https://discord.com/api/webhooks/REPLACE_ME
+ALCHEAT_MAX_DEVICES=1
